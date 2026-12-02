@@ -49,7 +49,7 @@ const transformCrosswordResult = (crossword: CrosswordResult): CWGResult => {
       );
       const isVertical = placedWords.some(
         (item) =>
-          item.direction === "horizontal" &&
+          item.direction === "vertical" &&
           item.startRow === rowIndex &&
           item.endRow === rowIndex &&
           item.startCol >= columnIndex &&
@@ -93,23 +93,39 @@ export default function App() {
   const [wordDirection, setWordDirection] = useState<"across" | "down" | null>(
     null,
   );
+  const [isGenerating, setIsGenerating] = useState(false);
+
   const inputReferences = useRef<HTMLInputElement[][]>([]);
   const numberedLabels = generateNumberedLabels(cwResult);
 
   useEffect(() => {
     const controller = new AbortController();
-    const signal = controller.signal;
-    fetch(`${baseUrl}bases.json`, { signal })
+
+    fetch(`${baseUrl}bases.json`, {
+      signal: controller.signal,
+    })
       .then((resource) => {
         if (!resource.ok) {
           throw new Error("Failed to load /bases.json");
         }
+
         return resource.json() as Promise<Category[]>;
       })
-      .then(setCategories)
+      .then((data) => {
+        if (!controller.signal.aborted) {
+          setCategories(data);
+        }
+      })
       .catch((error: unknown) => {
-        console.error(error);
-        setCategories([]);
+        if (error instanceof Error && error.name === "AbortError") {
+          return;
+        }
+
+        console.error("Error loading categories:", error);
+
+        if (!controller.signal.aborted) {
+          setCategories([]);
+        }
       });
 
     return () => {
@@ -138,20 +154,26 @@ export default function App() {
     const url = `${baseUrl}csv/${csvFileName}`;
 
     const controller = new AbortController();
-    const signal = controller.signal;
 
-    fetch(url, { signal })
+    fetch(url, { signal: controller.signal })
       .then((resource) => {
         if (!resource.ok) {
           throw new Error(`Failed to fetch ${url}`);
         }
+
         return resource.text();
       })
       .then((csvData) => {
+        if (controller.signal.aborted) {
+          return;
+        }
+
         const lines = csvData.split("\n");
+
         const parsed: Row[] = lines
           .map((line) => {
             const columns = line.split(";");
+
             return {
               def: columns[1] ? columns[1].trim() : "",
               term: columns[0] ? columns[0].trim() : "",
@@ -163,8 +185,15 @@ export default function App() {
         setRows(parsed);
       })
       .catch((error: unknown) => {
+        if (error instanceof Error && error.name === "AbortError") {
+          return;
+        }
+
         console.error("Error reading CSV:", error);
-        setRows([]);
+
+        if (!controller.signal.aborted) {
+          setRows([]);
+        }
       });
 
     return () => {
@@ -187,36 +216,59 @@ export default function App() {
     [lastDirection],
   );
 
-  const handleGenerate = (event: React.MouseEvent) => {
-    if (rows.length === 0) {
+  const handleGenerate = () => {
+    if (rows.length === 0 || isGenerating) {
       return;
     }
 
-    const button = event.target as HTMLButtonElement;
-    button.disabled = true;
+    setIsGenerating(true);
     setCurrentWord(null);
+
     try {
       const rand = new Rand(new Date().toISOString(), PRNG.xoshiro128ss);
+
       const wordList = rows
         .map((r) => r.term.toUpperCase())
-        .filter((item) => item.length <= maxGridSize)
-        .toSorted((a, b) => a.length * rand.next() - b.length * rand.next());
+        .filter((item) => item.length > 1 && item.length <= maxGridSize);
 
-      let newCW = generateCrossword(wordList, {
-        maxAttempts: 100,
-        maxGridSize,
-        validationLevel: "strict",
-        wordCount: wordList.length,
-      });
-      while (newCW.grid.length <= 2 || newCW.grid[0].length <= 2) {
-        newCW = generateCrossword(wordList, {
-          maxAttempts: 100,
-          maxGridSize,
-          wordCount: wordList.length,
-        });
+      // Shuffle instead of using randomness inside the sort comparator.
+      for (let index = wordList.length - 1; index > 0; index--) {
+        const index_ = Math.floor(rand.next() * (index + 1));
+        [wordList[index], wordList[index_]] = [
+          wordList[index_],
+          wordList[index],
+        ];
       }
-      const transformedResult = transformCrosswordResult(newCW);
+
+      if (wordList.length === 0) {
+        throw new Error("No suitable words for crossword generation.");
+      }
+
+      const MAX_RETRIES = 5;
+      let validResult: CrosswordResult | null = null;
+
+      for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
+        const result = generateCrossword(wordList, {
+          maxAttempts: 20,
+          maxGridSize,
+          validationLevel: "strict",
+          wordCount: Math.min(wordList.length, 12),
+        });
+
+        if (result.grid.length > 2 && (result.grid[0]?.length ?? 0) > 2) {
+          validResult = result;
+          break;
+        }
+      }
+
+      if (!validResult) {
+        throw new Error("Could not generate a valid crossword.");
+      }
+
+      const transformedResult = transformCrosswordResult(validResult);
+
       setCwResult(transformedResult);
+
       setUserGrid(
         Array.from({ length: transformedResult.height }, () =>
           Array.from({ length: transformedResult.width }, () => ""),
@@ -225,11 +277,10 @@ export default function App() {
     } catch (error) {
       console.error("Crossword generation failed:", error);
       setCwResult(null);
+      setUserGrid([]);
+    } finally {
+      setIsGenerating(false);
     }
-
-    setTimeout(() => {
-      button.disabled = false;
-    }, 3000);
   };
 
   const handleFocus = useCallback(
@@ -409,11 +460,12 @@ export default function App() {
       {rows.length > 0 && (
         <div style={{ marginBottom: 20 }}>
           <button
+            disabled={isGenerating}
             onClick={handleGenerate}
             style={{ marginLeft: 10 }}
             type="button"
           >
-            Generate Crossword
+            {isGenerating ? "Generating..." : "Generate Crossword"}
           </button>
         </div>
       )}
