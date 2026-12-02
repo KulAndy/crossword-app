@@ -32,10 +32,10 @@ td:empty {
 
 td div:first-child {
   color: black;
-  font-size: 8;
-  left: 2;
+  font-size: 8px;
+  left: 2px;
   position: absolute;
-  top: 2;
+  top: 2px;
 }
 
 th {
